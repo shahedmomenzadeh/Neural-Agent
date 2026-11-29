@@ -14,7 +14,8 @@ while True:
     for message in db.execute("""
         SELECT * FROM outbox WHERE channel = 'cli' AND status = 'pending' ORDER BY id
     """).fetchall():
-        print(f"\nagent> {message['text']}")
+        prefix = f"[file: {message['file_path']}] " if message["file_path"] else ""
+        print(f"\nagent> {prefix}{message['text']}")
         db.execute("UPDATE outbox SET status = 'sent' WHERE id = ?", (message["id"],))
     # Approval requests: answer them with agentctl.
     for approval in db.execute("SELECT * FROM approvals WHERE channel = 'cli' AND NOT shown").fetchall():

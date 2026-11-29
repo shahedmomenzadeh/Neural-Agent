@@ -1,9 +1,12 @@
+import json
+import posixpath
 import time
 
-from harness.db import connect
+from harness.db import connect, get_setting, set_setting
 from harness.agent import run_agent
 from harness.commit import commit
 from harness.dream import dream
+from harness.engine import translate_host_path
 from harness.history import backup as backup_history, log
 
 db = connect()
@@ -19,6 +22,7 @@ IDLE_LIMIT_MINUTES = 60   # the prompt cache lives ~1h, so resuming within it is
 # User messages that may join the current run (batching or steering): pending,
 # from a person, and not past a pending /new, which must split the conversation.
 JOINABLE = f"""status = 'pending' AND source IN ({marks}) AND trim(text) NOT IN ('/new', '/dream', '/commit')
+    AND trim(text) NOT LIKE '/allow_dir%'
     AND id < (SELECT coalesce(min(id), 1e18) FROM events
               WHERE status = 'pending' AND trim(text) = '/new')"""
 
@@ -46,6 +50,7 @@ def recent_chat(before_id, pairs=3):
         SELECT text, reply FROM events
         WHERE source IN ({marks}) AND status = 'done' AND id < ?
           AND trim(text) NOT IN ('/new', '/dream', '/commit')
+          AND trim(text) NOT LIKE '/allow_dir%'
           AND id > (SELECT coalesce(max(id), 0) FROM events WHERE trim(text) = '/new')
         ORDER BY id DESC LIMIT 10""", (*USER_SOURCES, before_id)).fetchall()
     exchanges = []  # messages answered together (batching) share one reply
@@ -91,6 +96,36 @@ while True:
         db.execute("DELETE FROM sessions WHERE key = 'chat'")
         reply_to([event], "Started a new conversation.")
         print(f"worker: #{event['id']} /new -> chat session cleared")
+        continue
+
+    # /allow_dir: dynamically grant or revoke read-only host directory access.
+    stripped_cmd = event["text"].strip()
+    if stripped_cmd == "/allow_dir" or stripped_cmd.startswith("/allow_dir "):
+        arg = stripped_cmd[len("/allow_dir"):].strip()
+        try:
+            current = json.loads(get_setting(db, "allowed_host_dirs", "[]") or "[]")
+        except json.JSONDecodeError:
+            current = []
+        if not arg or arg.lower() == "list":
+            msg = "Allowed host directories: " + (", ".join(current) if current else "(none)")
+        elif arg.lower() == "off":
+            set_setting(db, "allowed_host_dirs", "[]")
+            msg = "Revoked all host directory access."
+        elif arg.lower() == "all":
+            set_setting(db, "allowed_host_dirs", json.dumps(["ALL"]))
+            msg = "Allowed read-only access to all mounted host drives (/host)."
+        else:
+            translated = posixpath.normpath(translate_host_path(arg))
+            if not translated.startswith("/host"):
+                msg = f"Invalid host path: {arg!r} (use e.g. D:/programming, /mnt/d/programming, all, off, or list)"
+            else:
+                updated = [p for p in current if p != "ALL"]
+                if translated not in updated:
+                    updated.append(translated)
+                set_setting(db, "allowed_host_dirs", json.dumps(updated))
+                msg = "Allowed host directories (read-only): " + ", ".join(updated)
+        reply_to([event], msg)
+        print(f"worker: #{event['id']} /allow_dir -> {msg}")
         continue
 
     # /dream: review recent conversations and update memory (see dream.py).
@@ -166,7 +201,12 @@ while True:
     try:
         # The chat is one fast session (it hands heavy work to a strong subagent itself);
         # a timer runs on the model it was set with.
-        result = run_agent(prompt, session_id, more_messages, model=event["model"] or "fast")
+        allowed_dirs = get_setting(db, "allowed_host_dirs", "[]") or "[]"
+        result = run_agent(
+            prompt, session_id, more_messages,
+            model=event["model"] or "fast",
+            extra_env={"ALLOWED_HOST_DIRS": allowed_dirs},
+        )
     except Exception as error:
         db.executemany("UPDATE events SET status = 'failed', reply = ? WHERE id = ?",
                        [(str(error), e["id"]) for e in events])

@@ -76,6 +76,9 @@ def agent_env(extra_env: dict | None = None):
         "GIT_DIR": str(WORKSPACE_GIT),
         "GIT_WORK_TREE": str(WORKSPACE),
     }
+    for key in ("UV_CACHE_DIR", "UV_PROJECT_ENVIRONMENT", "UV_LINK_MODE"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
     if api_key:
         env["OPENAI_API_KEY"] = api_key
     if extra_env:
@@ -98,7 +101,10 @@ def prepare_repo():
     # Never commit things that look like secrets, whatever the agent writes.
     # history/ is the conversation log, which has its own repo (history.py), and
     # uploads/ holds files you sent: often big, often private, so not backed up.
-    (WORKSPACE_GIT / "info" / "exclude").write_text(".env*\n*.key\nsecrets/\nhistory/\nuploads/\n")
+    (WORKSPACE_GIT / "info" / "exclude").write_text(
+        ".env*\n*.key\nsecrets/\nhistory/\nuploads/\n"
+        ".venv/\nvenv/\n__pycache__/\n*.pyc\n.uv-cache/\nnode_modules/\n"
+    )
 
 
 def prepare_home():
@@ -114,7 +120,7 @@ def prepare_home():
 
 
 def run_agent(prompt, session_id=None, more_messages=lambda: [], model="fast",
-              system=None, harness=True, extra=(), on_event=None):
+              system=None, harness=True, extra=(), on_event=None, extra_env=None):
     """Run one turn on `model` ('fast'/'strong', legacy 'sonnet'/'opus', or
     any model ID). session_id=None starts a new conversation, otherwise resumes it.
     For site chats (web/sites.py): harness=False disables shell, harness MCP,
@@ -136,7 +142,8 @@ def run_agent(prompt, session_id=None, more_messages=lambda: [], model="fast",
     host, port = RUNNER.split(":")
     sock = socket.create_connection((host, int(port)))
     stdin, stdout = sock.makefile("w"), sock.makefile("r")
-    stdin.write(json.dumps(command) + "\n")
+    payload = {"args": command, "env": extra_env} if extra_env else command
+    stdin.write(json.dumps(payload) + "\n")
 
     def send(text):
         stdin.write(json.dumps({"event": "user", "message": {"content": text}}) + "\n")
@@ -195,7 +202,7 @@ def run_agent(prompt, session_id=None, more_messages=lambda: [], model="fast",
         error = last.get("error") or last.get("status") or "unknown error"
         if session_id and "not found" in error.lower():
             print("agent: conversation not found, starting a new one")
-            return run_agent(prompt, None, more_messages, model, system, harness, extra, on_event)
+            return run_agent(prompt, None, more_messages, model, system, harness, extra, on_event, extra_env)
         raise RuntimeError(error)
     usage = last.get("usage") or {}
     return {

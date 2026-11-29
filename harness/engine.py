@@ -5,9 +5,12 @@ runs an OpenAI `/chat/completions` tool-calling loop in the workspace, and emits
 `init`, `step_update`, and `result` NDJSON events on stdout.
 """
 import argparse
+import base64
 import html as html_lib
 import json
+import mimetypes
 import os
+import posixpath
 import queue
 import re
 import subprocess
@@ -22,7 +25,12 @@ from pathlib import Path
 WORKSPACE = Path.cwd().resolve()
 MCP_URL = os.environ.get("MCP_URL", "http://127.0.0.1:8001/mcp")
 MAX_TURNS_IN_LOOP = 40
-MAX_TOOL_OUTPUT = 20000
+MAX_TOOL_OUTPUT = int(os.environ.get("MAX_TOOL_OUTPUT", "20000"))
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+SECRET_DIRS = {".ssh", ".aws", ".gnupg", ".kube"}
+_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
+_UPLOAD_RE = re.compile(r"\[The person uploaded a file\. It's saved at ([^\]]+)\]")
 
 DENY_CMD_PATTERN = re.compile(
     r"(?:^|[;&|]\s*|&&\s*|\|\|\s*)(?:git\s+(?:reset|rebase)\b|git\s+commit\s+--amend\b)"
@@ -46,11 +54,67 @@ def truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
     return text[:limit] + f"\n... [truncated {len(text) - limit} chars]"
 
 
-def resolve_path(raw: str) -> Path:
-    p = Path(raw)
+def translate_host_path(raw: str) -> str:
+    """Translate Windows (D:\\foo, D:/foo) or WSL (/mnt/d/foo) paths to /host/d/foo."""
+    s = raw.strip()
+    m = _DRIVE_RE.match(s)
+    if m:
+        drive = m.group(1).lower()
+        rest = (m.group(2) or "").replace("\\", "/").lstrip("/")
+        return f"/host/{drive}/{rest}" if rest else f"/host/{drive}"
+    if s == "/mnt" or s.startswith("/mnt/"):
+        return "/host" + s[4:]
+    return s
+
+
+def allowed_host_dirs() -> list[Path | str]:
+    """Return allowed host directories parsed from ALLOWED_HOST_DIRS env var."""
+    try:
+        items = json.loads(os.environ.get("ALLOWED_HOST_DIRS", "[]") or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    result: list[Path | str] = []
+    for item in items:
+        if item == "ALL":
+            return ["ALL"]
+        if isinstance(item, str) and item.strip():
+            result.append(Path(posixpath.normpath(translate_host_path(item))).resolve())
+    return result
+
+
+def is_secret_path(target: Path) -> bool:
+    """Block sensitive credential files and directories."""
+    if str(target).startswith("/run/agent-secrets") or "agent-secrets" in target.parts:
+        return True
+    if any(part.lower() in SECRET_DIRS for part in target.parts):
+        return True
+    name = target.name.lower()
+    return (
+        name.startswith(".env")
+        or name.endswith((".key", ".pem"))
+        or name.startswith(("id_rsa", "id_ed25519"))
+    )
+
+
+def resolve_path(raw: str, write: bool = False) -> Path:
+    translated = translate_host_path(raw or ".")
+    p = Path(translated)
     target = (p if p.is_absolute() else WORKSPACE / p).resolve()
     if str(target).startswith("/run/agent-secrets") or "agent-secrets" in target.parts:
         raise PermissionError("Access to /run/agent-secrets is denied. Use `with-secrets NAME -- command`.")
+    if write:
+        if not target.is_relative_to(WORKSPACE):
+            raise PermissionError("Writes are restricted to the agent workspace.")
+        return target
+    host_root = Path("/host").resolve()
+    if target == host_root or target.is_relative_to(host_root):
+        allowed = allowed_host_dirs()
+        if "ALL" not in allowed and not any(target.is_relative_to(d) for d in allowed if isinstance(d, Path)):
+            raise PermissionError("Host directory access is not enabled for this path. Use /allow_dir in chat.")
+        if is_secret_path(target):
+            raise PermissionError("Access to secret/credential files is denied.")
     return target
 
 
@@ -75,15 +139,23 @@ def _parse_mcp_response(raw: str) -> dict:
     raise RuntimeError(f"Unexpected MCP response: {raw[:200]}")
 
 
-def _mcp_post(payload: dict, session_id: str | None = None, timeout: int = 30) -> tuple[dict | None, str | None]:
+def _mcp_post(
+    payload: dict,
+    session_id: str | None = None,
+    timeout: int = 30,
+    url: str | None = None,
+    extra_headers: dict | None = None,
+) -> tuple[dict | None, str | None]:
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
+    if extra_headers:
+        headers.update(extra_headers)
     if session_id:
         headers["Mcp-Session-Id"] = session_id
     req = urllib.request.Request(
-        MCP_URL,
+        url or MCP_URL,
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
         method="POST",
@@ -94,28 +166,10 @@ def _mcp_post(payload: dict, session_id: str | None = None, timeout: int = 30) -
         return (_parse_mcp_response(body) if body else None), new_sid
 
 
-def mcp_call(name: str, arguments: dict, timeout: int = 30):
-    _, sid = _mcp_post({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "neural-agent-engine", "version": "1.0"},
-        },
-    })
-    _mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session_id=sid)
-    resp, _ = _mcp_post(
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        },
-        session_id=sid,
-        timeout=timeout,
-    )
+def _unwrap_mcp_result(resp: dict | None):
+    if resp and resp.get("error"):
+        err = resp["error"]
+        raise RuntimeError(err.get("message") if isinstance(err, dict) else str(err))
     result = (resp or {}).get("result") or {}
     if "structuredContent" in result and isinstance(result["structuredContent"], dict):
         return result["structuredContent"]
@@ -127,6 +181,160 @@ def mcp_call(name: str, arguments: dict, timeout: int = 30):
         except json.JSONDecodeError:
             pass
     return joined
+
+
+def _http_mcp_exchange(url: str, extra_headers: dict | None, method: str, params: dict, timeout: int = 30):
+    _, sid = _mcp_post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "neural-agent-engine", "version": "1.0"},
+            },
+        },
+        url=url,
+        extra_headers=extra_headers,
+        timeout=timeout,
+    )
+    _mcp_post(
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        session_id=sid,
+        url=url,
+        extra_headers=extra_headers,
+        timeout=timeout,
+    )
+    resp, _ = _mcp_post(
+        {"jsonrpc": "2.0", "id": 2, "method": method, "params": params},
+        session_id=sid,
+        url=url,
+        extra_headers=extra_headers,
+        timeout=timeout,
+    )
+    return resp
+
+
+def _stdio_mcp_exchange(spec: dict, method: str, params: dict, timeout: int = 30) -> dict | None:
+    cmd = [spec["command"], *(spec.get("args") or [])]
+    env = {**os.environ, **{str(k): str(v) for k, v in (spec.get("env") or {}).items()}}
+    proc = subprocess.Popen(
+        cmd,
+        cwd=WORKSPACE,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "neural-agent-engine", "version": "1.0"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": method, "params": params},
+        ]
+        assert proc.stdin and proc.stdout
+        for r in reqs:
+            proc.stdin.write(json.dumps(r) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        deadline_result = None
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("id") == 2:
+                deadline_result = obj
+                break
+        proc.wait(timeout=timeout)
+        return deadline_result
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def mcp_call(name: str, arguments: dict, timeout: int = 30):
+    resp = _http_mcp_exchange(MCP_URL, None, "tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
+    return _unwrap_mcp_result(resp)
+
+
+_EXTERNAL_MCP_CACHE: tuple[list[dict], dict[str, tuple[dict, str]]] | None = None
+
+
+def _load_mcp_config() -> dict[str, dict]:
+    cfg_path = WORKSPACE / ".agents" / "mcp_config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else data
+    if not isinstance(servers, dict):
+        return {}
+    return {k: v for k, v in servers.items() if isinstance(v, dict)}
+
+
+def _sanitize_fn_part(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", text)
+
+
+def _call_external_mcp(spec: dict, method: str, params: dict, timeout: int = 30) -> dict | None:
+    url = spec.get("serverUrl") or spec.get("url")
+    if url:
+        return _http_mcp_exchange(url, spec.get("headers"), method, params, timeout=timeout)
+    if spec.get("command"):
+        return _stdio_mcp_exchange(spec, method, params, timeout=timeout)
+    raise RuntimeError("Invalid MCP server config (missing serverUrl/url or command)")
+
+
+def discover_external_mcp_tools(refresh: bool = False) -> tuple[list[dict], dict[str, tuple[dict, str]]]:
+    """Discover tools from `agent/.agents/mcp_config.json` and map them to OpenAI schemas."""
+    global _EXTERNAL_MCP_CACHE
+    if _EXTERNAL_MCP_CACHE is not None and not refresh:
+        return _EXTERNAL_MCP_CACHE
+
+    schemas: list[dict] = []
+    routes: dict[str, tuple[dict, str]] = {}
+    for server_name, spec in _load_mcp_config().items():
+        try:
+            resp = _call_external_mcp(spec, "tools/list", {}, timeout=15)
+            tools = ((resp or {}).get("result") or {}).get("tools") or []
+            for tool in tools:
+                orig_name = tool.get("name")
+                if not orig_name:
+                    continue
+                fn_name = f"mcp__{_sanitize_fn_part(server_name)}__{_sanitize_fn_part(orig_name)}"
+                params = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {"type": "object", "properties": {}}
+                if "type" not in params:
+                    params = {"type": "object", **params}
+                schemas.append({
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "description": tool.get("description") or f"External MCP tool {orig_name} from {server_name}.",
+                        "parameters": params,
+                    },
+                })
+                routes[fn_name] = (spec, orig_name)
+        except Exception as err:
+            print(f"engine: external MCP {server_name} discovery failed: {err}", file=sys.stderr)
+    _EXTERNAL_MCP_CACHE = (schemas, routes)
+    return _EXTERNAL_MCP_CACHE
 
 
 # --- System prompt assembly -------------------------------------------------
@@ -174,6 +382,56 @@ def build_system_prompt(site_chat: bool, extra_system: str | None) -> str:
 
 
 # --- Tool definitions & execution -------------------------------------------
+
+def _image_data_url(path: Path) -> str | None:
+    """Encode an image file as a base64 data URL (up to MAX_IMAGE_BYTES)."""
+    if path.suffix.lower() not in IMAGE_EXTS or not path.is_file():
+        return None
+    if path.stat().st_size > MAX_IMAGE_BYTES:
+        return None
+    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def build_user_content(text: str) -> str | list[dict]:
+    """Attach uploaded image files as multimodal `image_url` blocks when referenced."""
+    blocks: list[dict] = []
+    for match in _UPLOAD_RE.findall(text):
+        try:
+            p = resolve_path(match.strip())
+            url = _image_data_url(p)
+            if url:
+                blocks.append({"type": "image_url", "image_url": {"url": url}})
+        except Exception:
+            continue
+    if not blocks:
+        return text
+    return [{"type": "text", "text": text}, *blocks]
+
+
+def strip_image_data_urls(messages: list[dict]) -> list[dict]:
+    """Replace base64 image payloads with placeholders before persisting session JSON."""
+    cleaned: list[dict] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            new_blocks = []
+            for block in content:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "image_url"
+                    and isinstance(block.get("image_url"), dict)
+                    and str(block["image_url"].get("url", "")).startswith("data:")
+                ):
+                    new_blocks.append({"type": "text", "text": "[image attached]"})
+                else:
+                    new_blocks.append(block)
+            cleaned.append({**msg, "content": new_blocks})
+        else:
+            cleaned.append(msg)
+    return cleaned
+
 
 def tool_schemas(site_chat: bool, allow_delegate: bool) -> list[dict]:
     base = [
@@ -269,21 +527,38 @@ def tool_schemas(site_chat: bool, allow_delegate: bool) -> list[dict]:
     if site_chat:
         return base
 
-    base.append({
-        "type": "function",
-        "function": {
-            "name": "run_command",
-            "description": "Run a shell command in the workspace.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "description": {"type": "string", "description": "Brief reason for the command."},
+    base.extend([
+        {
+            "type": "function",
+            "function": {
+                "name": "view_image",
+                "description": "Attach a workspace or allowed host image file into context for visual inspection.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string", "description": "Path to the image file."}},
+                    "required": ["path"],
                 },
-                "required": ["command"],
             },
         },
-    })
+        {
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a shell command in the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "description": {"type": "string", "description": "Brief reason for the command."},
+                        "timeout": {"type": "integer", "description": "Optional timeout in seconds (default 300, max 600)."},
+                    },
+                    "required": ["command"],
+                },
+            },
+        },
+    ])
+    ext_schemas, _ = discover_external_mcp_tools()
+    base.extend(ext_schemas)
     if allow_delegate:
         base.extend([
             {
@@ -309,6 +584,21 @@ def tool_schemas(site_chat: bool, allow_delegate: bool) -> list[dict]:
                         "type": "object",
                         "properties": {"text": {"type": "string"}},
                         "required": ["text"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "send_file",
+                    "description": "Send an image, PDF, or document from the workspace (`agent/`) to the person on Telegram.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "File path inside the workspace (`agent/`)."},
+                            "caption": {"type": "string", "description": "Optional caption for the file."},
+                        },
+                        "required": ["path"],
                     },
                 },
             },
@@ -369,7 +659,13 @@ def tool_schemas(site_chat: bool, allow_delegate: bool) -> list[dict]:
     return base
 
 
-def exec_tool(name: str, args: dict, site_chat: bool, strong_model: str) -> str:
+def exec_tool(
+    name: str,
+    args: dict,
+    site_chat: bool,
+    strong_model: str,
+    pending_images: list[dict] | None = None,
+) -> str:
     try:
         if name == "read_file":
             p = resolve_path(args["path"])
@@ -382,14 +678,14 @@ def exec_tool(name: str, args: dict, site_chat: bool, strong_model: str) -> str:
             return truncate("\n".join(selected))
 
         if name == "write_file":
-            p = resolve_path(args["path"])
+            p = resolve_path(args["path"], write=True)
             check_site_write(p, site_chat)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(args["content"], encoding="utf-8")
             return f"wrote {len(args['content'])} chars to {args['path']}"
 
         if name == "edit_file":
-            p = resolve_path(args["path"])
+            p = resolve_path(args["path"], write=True)
             check_site_write(p, site_chat)
             if not p.is_file():
                 return f"error: file not found: {args['path']}"
@@ -405,9 +701,12 @@ def exec_tool(name: str, args: dict, site_chat: bool, strong_model: str) -> str:
             if not root.is_dir():
                 return f"error: directory not found: {args.get('path')}"
             pattern = args.get("pattern") or "*"
+            host_root = Path("/host").resolve()
             results = []
             for p in sorted(root.rglob(pattern)):
                 if ".git" in p.parts:
+                    continue
+                if p.is_relative_to(host_root) and is_secret_path(p):
                     continue
                 if p.is_file():
                     try:
@@ -422,9 +721,12 @@ def exec_tool(name: str, args: dict, site_chat: bool, strong_model: str) -> str:
         if name == "grep_search":
             root = resolve_path(args.get("path") or ".")
             rx = re.compile(args["query"], re.IGNORECASE)
+            host_root = Path("/host").resolve()
             hits = []
             files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file() and ".git" not in p.parts)
             for f in files:
+                if f.is_relative_to(host_root) and is_secret_path(f):
+                    continue
                 try:
                     lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
                 except Exception:
@@ -453,6 +755,17 @@ def exec_tool(name: str, args: dict, site_chat: bool, strong_model: str) -> str:
         if site_chat:
             return f"error: tool {name} is disabled in site chat"
 
+        if name == "view_image":
+            p = resolve_path(args["path"])
+            if not p.is_file():
+                return f"error: image not found: {args['path']}"
+            url = _image_data_url(p)
+            if not url:
+                return f"error: unsupported or oversized image (>10 MB): {args['path']}"
+            if pending_images is not None:
+                pending_images.append({"path": args["path"], "url": url})
+            return f"attached image {args['path']} for visual inspection"
+
         if name == "run_command":
             cmd = args["command"]
             if DENY_CMD_PATTERN.search(cmd):
@@ -472,13 +785,14 @@ def exec_tool(name: str, args: dict, site_chat: bool, strong_model: str) -> str:
                 if not isinstance(decision, dict) or decision.get("behavior") != "allow":
                     msg = decision.get("message") if isinstance(decision, dict) else "Denied."
                     return f"error: {msg}"
+            cmd_timeout = max(1, min(600, int(args.get("timeout") or 300)))
             proc = subprocess.run(
                 cmd,
                 shell=True,
                 cwd=WORKSPACE,
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=cmd_timeout,
             )
             out = (proc.stdout or "") + (proc.stderr or "")
             if proc.returncode != 0:
@@ -500,9 +814,28 @@ def exec_tool(name: str, args: dict, site_chat: bool, strong_model: str) -> str:
             )
             return text
 
+        if name == "send_file":
+            p = resolve_path(args["path"])
+            if not p.is_relative_to(WORKSPACE):
+                return "error: send_file path must be inside the workspace"
+            if not p.is_file():
+                return f"error: file not found: {args['path']}"
+            res = mcp_call("send_file", {
+                "path": p.relative_to(WORKSPACE).as_posix(),
+                "caption": args.get("caption") or "",
+            })
+            return json.dumps(res) if isinstance(res, (dict, list)) else str(res)
+
         if name in ("send_message", "set_followup", "create_schedule", "list_timers", "cancel_timer"):
             res = mcp_call(name, args)
             return json.dumps(res) if isinstance(res, (dict, list)) else str(res)
+
+        _, ext_routes = discover_external_mcp_tools()
+        if name in ext_routes:
+            spec, orig_name = ext_routes[name]
+            resp = _call_external_mcp(spec, "tools/call", {"name": orig_name, "arguments": args}, timeout=60)
+            res = _unwrap_mcp_result(resp)
+            return truncate(json.dumps(res) if isinstance(res, (dict, list)) else str(res))
 
         return f"error: unknown tool {name}"
     except Exception as error:
@@ -672,7 +1005,7 @@ def run_completion_loop(
                 if steered is None:
                     pending_user.put(None)
                     break
-                messages.append({"role": "user", "content": steered})
+                messages.append({"role": "user", "content": build_user_content(steered)})
 
         data = chat_completion(model, messages, tools)
         u = data.get("usage") or {}
@@ -700,6 +1033,7 @@ def run_completion_loop(
         if not tool_calls:
             return (msg.get("content") or "").strip(), usage_total
 
+        pending_images: list[dict] = []
         for call in tool_calls:
             fn = call.get("function") or {}
             tname = fn.get("name", "")
@@ -714,12 +1048,17 @@ def run_completion_loop(
                 "tool_name": tname,
                 "tool_info": {"parameters": targs},
             })
-            output = exec_tool(tname, targs, site_chat, strong_model)
+            output = exec_tool(tname, targs, site_chat, strong_model, pending_images=pending_images)
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.get("id") or str(uuid.uuid4()),
                 "content": output,
             })
+        if pending_images:
+            blocks: list[dict] = [{"type": "text", "text": "Attached image(s) from view_image:"}]
+            for item in pending_images:
+                blocks.append({"type": "image_url", "image_url": {"url": item["url"]}})
+            messages.append({"role": "user", "content": blocks})
 
     return "Reached maximum tool steps for this turn.", usage_total
 
@@ -789,7 +1128,7 @@ def main():
         first = turn_trigger.get()
         if first is None:
             break
-        messages.append({"role": "user", "content": first})
+        messages.append({"role": "user", "content": build_user_content(first)})
 
         try:
             reply, usage = run_completion_loop(
@@ -802,7 +1141,7 @@ def main():
             )
             total_usage["input_tokens"] += usage["input_tokens"]
             total_usage["output_tokens"] += usage["output_tokens"]
-            session_file.write_text(json.dumps(messages), encoding="utf-8")
+            session_file.write_text(json.dumps(strip_image_data_urls(messages)), encoding="utf-8")
             emit("result", {
                 "conversation_id": sid,
                 "status": "SUCCESS",

@@ -32,14 +32,19 @@ services:
       SITES_URL: ${SITES_URL:-http://127.0.0.1:8080}
       SECRETS_URL: ${SECRETS_URL:-http://127.0.0.1:8081}
       TZ: ${TZ:-UTC}
+      UV_CACHE_DIR: /app/venvs/.uv-cache
+      UV_PROJECT_ENVIRONMENT: /app/venvs/default
+      UV_LINK_MODE: copy
     volumes:
       - ./agent:/app/agent
       # Read-only: skill scripts. Otherwise the agent could rewrite an allowed script.
       - ./agent/.agents:/app/agent/.agents:ro
       - agent-home:/app/data/agent-home
+      - agent-venvs:/app/venvs
       - workspace-git:/app/data/workspace.git     # the workspace's git history
       - agent-secrets:/run/agent-secrets:ro       # your keys, used through with-secrets
       - chat-history:/app/agent/history:ro        # the conversation log: it can read, not change
+      - /mnt:/host:ro                             # host drives (filtered by ALLOWED_HOST_DIRS)
 
   worker:
     <<: *harness
@@ -76,6 +81,7 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
     volumes:
       - harness-data:/app/data
+      - ./agent:/app/agent:ro                 # to deliver files sent via send_file
       - ./agent/uploads:/app/agent/uploads   # files you send go here, for the agent to read
 
   console:
@@ -131,6 +137,7 @@ services:
 volumes:
   harness-data:
   agent-home:
+  agent-venvs:
   workspace-git:
   agent-secrets:
   chat-history:

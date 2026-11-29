@@ -9,12 +9,14 @@
     uv run python -m channels.telegram
 """
 import json
+import mimetypes
 import os
+import re
 import sys
 import threading
-import re
 import time
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +41,39 @@ def call(method, http_timeout=10, **params):
     A short timeout: if a connection hangs, we fail fast and retry."""
     request = urllib.request.Request(f"{API}/{method}", data=json.dumps(params).encode(),
                                      headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=http_timeout) as response:
+        return json.load(response)["result"]
+
+
+PHOTO_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def call_multipart(method, fields: dict, file_field: str, file_path: Path, http_timeout=60):
+    """Call a Telegram Bot API method with multipart/form-data to upload a file."""
+    boundary = f"----neuralagent-{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+    mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{file_path.name}"\r\n'
+        f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+    )
+    parts.append(file_path.read_bytes())
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+    request = urllib.request.Request(
+        f"{API}/{method}",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
     with urllib.request.urlopen(request, timeout=http_timeout) as response:
         return json.load(response)["result"]
 
@@ -151,14 +186,25 @@ def deliver():
             SELECT * FROM outbox WHERE channel = 'telegram' AND status = 'pending' ORDER BY id
         """).fetchall():
             try:
-                text = message["text"]
-                for start in range(0, len(text), 4000):  # Telegram's limit is 4096 chars
-                    call("sendMessage", chat_id=CHAT_ID, text=text[start:start + 4000])
+                text = message["text"] or ""
+                file_rel = message["file_path"]
+                if file_rel:
+                    ws_root = WORKSPACE.resolve()
+                    target = (ws_root / file_rel).resolve()
+                    if not target.is_relative_to(ws_root) or not target.is_file():
+                        call("sendMessage", chat_id=CHAT_ID, text=f"Could not find file to send: {file_rel}")
+                    elif target.suffix.lower() in PHOTO_EXTS:
+                        call_multipart("sendPhoto", {"chat_id": CHAT_ID, "caption": text[:1024]}, "photo", target)
+                    else:
+                        call_multipart("sendDocument", {"chat_id": CHAT_ID, "caption": text[:1024]}, "document", target)
+                else:
+                    for start in range(0, len(text), 4000):  # Telegram's limit is 4096 chars
+                        call("sendMessage", chat_id=CHAT_ID, text=text[start:start + 4000])
             except Exception as error:
                 print(f"telegram: send failed ({error}), will retry")
                 break  # it stays 'pending', so the next loop tries again
             db.execute("UPDATE outbox SET status = 'sent' WHERE id = ?", (message["id"],))
-            print(f"telegram: out {message['text'][:60]!r}")
+            print(f"telegram: out {(message['file_path'] or message['text'])[:60]!r}")
         ask(db)
 
         busy = db.execute("""

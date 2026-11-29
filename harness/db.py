@@ -25,8 +25,13 @@ CREATE TABLE IF NOT EXISTS outbox (
     id         INTEGER PRIMARY KEY,
     channel    TEXT NOT NULL,                 -- where it goes: 'cli', later 'telegram'
     text       TEXT NOT NULL,
+    file_path  TEXT,                          -- optional path relative to agent/ for send_file
     status     TEXT NOT NULL DEFAULT 'pending',  -- pending -> sent
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS timers (
     id         INTEGER PRIMARY KEY,
@@ -71,9 +76,28 @@ def connect():
     db.execute("PRAGMA journal_mode=WAL")  # readers don't block the writer
     db.executescript(SCHEMA)
     # Columns added after the first release: add them to an older database.
-    for table, column in [("events", "model TEXT"), ("timers", "model TEXT NOT NULL DEFAULT 'fast'")]:
+    for table, column in [
+        ("events", "model TEXT"),
+        ("timers", "model TEXT NOT NULL DEFAULT 'fast'"),
+        ("outbox", "file_path TEXT"),
+    ]:
         try:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
         except sqlite3.OperationalError:
             pass  # already there
     return db
+
+
+def get_setting(db, key: str, default: str | None = None) -> str | None:
+    """Read a persisted setting from the `settings` table."""
+    row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(db, key: str, value: str):
+    """Persist a setting in the `settings` table."""
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )

@@ -8,7 +8,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Everything runs as an ordinary user, never root.
 RUN useradd --create-home --uid 1000 agent \
-    && mkdir -p /run/agent-secrets /app && chown agent:agent /run/agent-secrets /app
+    && mkdir -p /run/agent-secrets /app /app/venvs && chown agent:agent /run/agent-secrets /app /app/venvs
 # Owned by root, so the agent can't change how secrets get used (see the file).
 COPY bin/with-secrets /usr/local/bin/with-secrets
 RUN chmod 755 /usr/local/bin/with-secrets

@@ -11,10 +11,12 @@ import asyncio
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from croniter import croniter
 from mcp.server.mcpserver import MCPServer
 
+from harness.agent import WORKSPACE
 from harness.db import DB_TIME, connect, last_channel, next_run
 
 server = MCPServer("harness")
@@ -36,6 +38,27 @@ def send_message(text: str) -> str:
     db = connect()
     db.execute("INSERT INTO outbox (channel, text) VALUES (?, ?)", (last_channel(db), text))
     return "sent"
+
+
+@server.tool()
+def send_file(path: str, caption: str = "") -> str:
+    """Send a file (image, PDF, document) from the workspace to the person on Telegram.
+    `path` must be inside the workspace (`agent/`). Optional `caption` accompanies the file."""
+    raw = Path(path)
+    target = (raw if raw.is_absolute() else WORKSPACE / raw).resolve()
+    if str(target).startswith("/run/agent-secrets") or "agent-secrets" in target.parts:
+        return "error: cannot send files from /run/agent-secrets"
+    if not target.is_relative_to(WORKSPACE.resolve()):
+        return "error: path must be inside the workspace"
+    if target.exists() and not target.is_file():
+        return f"error: not a file: {path}"
+    rel = target.relative_to(WORKSPACE.resolve()).as_posix()
+    db = connect()
+    db.execute(
+        "INSERT INTO outbox (channel, text, file_path) VALUES (?, ?, ?)",
+        (last_channel(db), caption or "", rel),
+    )
+    return f"queued file {rel}"
 
 
 @server.tool()
