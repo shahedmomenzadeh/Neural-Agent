@@ -1,0 +1,29 @@
+# local planning notes
+planner/
+DESIGN.md
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# instance data and secrets: never committed
+.env
+.envrc
+/secrets/
+data/
+*.db
+*.db-wal
+*.db-shm
+# the agent's sites are instance data (the sites skill itself is committed)
+agent/sites/
+# the agent's memory is instance data (agent/AGENTS.md, which explains it, is committed)
+agent/memory/
+# the conversation log is instance data too
+agent/history/
+# files you send the agent
+agent/uploads/
+
+# macOS
+.DS_Store
+/compose.override.yaml

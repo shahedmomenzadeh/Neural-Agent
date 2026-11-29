@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Set up your agent and start it. All you need is Docker.
+#
+#   ./setup          answer a few questions here in the terminal
+#   ./setup --web    the same, as a page in your browser
+#
+# Run it again any time to change something.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# .env is the one place for these: values left over in your shell (say, from an
+# earlier manual setup) would otherwise win over it.
+unset OPENAI_BASE_URL OPENAI_API_KEY FAST_MODEL STRONG_MODEL \
+      TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID \
+      SITES_URL SECRETS_URL COMPOSE_PROJECT_NAME SETUP_PORT TZ
+
+if ! docker info >/dev/null 2>&1; then
+  echo "Docker isn't running. On a desktop, open Docker Desktop. On a server, install it with:"
+  echo "  curl -fsSL https://get.docker.com | sh"
+  exit 1
+fi
+
+# Your computer's timezone, as the suggested answer.
+HOST_TZ=$(readlink /etc/localtime 2>/dev/null | sed 's#.*/zoneinfo/##' || true)
+[ -n "$HOST_TZ" ] || HOST_TZ=$(cat /etc/timezone 2>/dev/null || echo UTC)
+
+# A name of its own for this copy, so two people's agents can share a server:
+# Docker names containers and volumes after it. Kept in .env once chosen.
+if ! grep -q '^COMPOSE_PROJECT_NAME=' .env 2>/dev/null; then
+  base=$(basename "$PWD" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_-'); name=$base; n=1
+  while true; do
+    owner=$(docker ps -a --filter "label=com.docker.compose.project=$name" \
+            --format '{{.Label "com.docker.compose.project.working_dir"}}' | head -1 || true)
+    { [ -z "$owner" ] || [ "$owner" = "$PWD" ]; } && break
+    n=$((n + 1)); name="$base-$n"   # taken by another copy on this machine
+  done
+  echo "COMPOSE_PROJECT_NAME=$name" >> .env
+fi
+
+# A free port for setup's page (8090, or the next free one).
+SETUP_PORT=8090
+while (echo >"/dev/tcp/127.0.0.1/$SETUP_PORT") 2>/dev/null; do SETUP_PORT=$((SETUP_PORT + 1)); done
+export SETUP_PORT
+
+echo "Building your agent (the first time takes a few minutes)..."
+docker compose build --quiet
+docker compose stop telegram >/dev/null 2>&1 || true  # setup reads your first Telegram message itself
+
+docker compose run --rm --service-ports -e HOST_TZ="$HOST_TZ" setup "$@"
+
+docker compose up -d --remove-orphans
+
+cat <<DONE
+
+✓ Your agent is running.
+
+  Chat:              your Telegram bot (say hi!)
+  Your pages:        http://127.0.0.1:8080
+  Secrets:           http://127.0.0.1:8081
+
+  Logs:   docker compose logs -f worker
+  Stop:   docker compose down        Start again:  docker compose up -d
+DONE
