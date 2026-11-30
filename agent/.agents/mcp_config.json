@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "search": {
+      "serverUrl": "http://search-api:8000/mcp"
+    }
+  }
+}

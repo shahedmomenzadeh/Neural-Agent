@@ -9,6 +9,7 @@ A minimal, always-on personal AI assistant written in Python and orchestrated wi
 - **Two-tier model routing:** Uses `FAST_MODEL` for everyday chat and delegates heavy coding, research, or HTML tasks to `STRONG_MODEL` via `delegate_strong` (or timer `model="strong"`).
 - **Timers & cron schedules:** Schedule one-off follow-ups (`set_followup`) or recurring cron jobs (`create_schedule`), plus built-in hourly workspace commits (`/commit`) and nightly memory consolidation (`/dream` at 03:00).
 - **Persistent memory & searchable history:** Maintains `agent/memory/instructions.md` (standing orders), `agent/memory/index.md`, and `agent/memory/notes/*.md`, backed by a read-only daily conversation log in `agent/history/`.
+- **Built-in web search MCP:** Runs an internal SearXNG + Siftdog MCP stack (`searxng` + `search-api`) wired via `agent/.agents/mcp_config.json`, giving the agent `mcp__search__siftdog_search`, `mcp__search__siftdog_extract`, `mcp__search__siftdog_map`, and `mcp__search__siftdog_crawl`.
 - **Local web pages & secrets manager:** Generates interactive pages served at `http://127.0.0.1:8080` (each with a live chat widget) and manages API keys at `http://127.0.0.1:8081` using `with-secrets` so raw secret values are masked from command output.
 - **Interactive approvals:** Risky commands (`git push`, `gh`, `ssh`, `with-secrets`, deploys, etc.) pause and ask for your Approve / Deny confirmation via Telegram before running.
 - **Optional GitHub backups:** Backs up the workspace git repo and conversation history to two private GitHub repositories through a GitHub App you own.
@@ -220,6 +221,7 @@ docker compose exec worker python -m harness.agentctl deny 3
 | `channels/` | `telegram.py` (Telegram polling, media uploads, approval buttons) and `console.py` (stdin/stdout channel) |
 | `web/` | `sites.py` + `site_chat.js` (generated pages with chat widget on `:8080`) and `secrets_page.py` (API key manager on `:8081`) |
 | `onboarding/` | `wizard.py` and `wizard.html` behind `./setup` and `./setup --web` |
-| `agent/` | Agent workspace (`AGENTS.md`, `.agents/skills/`, and runtime `memory/`, `sites/`, `uploads/`, `history/`) |
+| `agent/` | Agent workspace (`AGENTS.md`, `.agents/skills/`, `.agents/mcp_config.json`, and runtime `memory/`, `sites/`, `uploads/`, `history/`) |
+| `search-api/` | Self-hosted Siftdog + SearXNG web search MCP server bundled into `compose.yaml` |
 | `bin/` | `with-secrets` wrapper that injects secrets into a single command and masks their values in output |
 | `Dockerfile` & `compose.yaml` | Container build and multi-service Compose stack |

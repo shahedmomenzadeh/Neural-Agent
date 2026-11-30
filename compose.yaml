@@ -115,6 +115,26 @@ services:
     volumes:
       - agent-secrets:/run/agent-secrets
 
+  # Built-in web search stack (SearXNG + Siftdog MCP server), internal to compose network.
+  searxng:
+    image: searxng/searxng:latest
+    restart: unless-stopped
+    volumes:
+      - ./search-api/docker/searxng/settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-change-me}
+
+  search-api:
+    image: ghcr.io/khsarvar/siftdog:latest
+    build: ./search-api
+    restart: unless-stopped
+    environment:
+      SEARXNG_URL: http://searxng:8080
+      ANSWER_ENABLED: "false"
+      MCP_ALLOWED_HOSTS: search-api:8000,search-api
+    depends_on:
+      - searxng
+
   # ./setup runs this: the questions, then .env. Not started by `up`.
   setup:
     <<: *harness

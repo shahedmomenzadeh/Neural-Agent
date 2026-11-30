@@ -13,4 +13,5 @@ agent/sites/
 .jj/
 planner/
 DESIGN.md
+search-api/
 **/__pycache__/
